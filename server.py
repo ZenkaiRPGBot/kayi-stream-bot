@@ -210,19 +210,21 @@ async def handle_api_file_info(request: web.Request) -> web.Response:
     })
 
 async def handle_health(request: web.Request) -> web.Response:
-    # Check database connectivity
+    # Check database connectivity. Bound the probe so a slow disk cannot consume
+    # Render's health-check deadline.
     db_ok = False
     try:
-        stats = await db.get_global_stats()
+        stats = await asyncio.wait_for(db.get_global_stats(), timeout=2.0)
         db_ok = True
     except Exception:
         stats = {"total_files": 0, "active_links": 0, "active_bytes": 0, "total_downloads": 0, "total_bytes": 0}
 
-    # Check MTProto connectivity
+    # Check MTProto connectivity. The probe must finish well inside the
+    # health-check deadline; a hung Telegram request must not block the response.
     mtproto_ok = False
     if pyrogram_client is not None:
         try:
-            me = await pyrogram_client.get_me()
+            me = await asyncio.wait_for(pyrogram_client.get_me(), timeout=2.0)
             mtproto_ok = me is not None
         except Exception:
             mtproto_ok = False

@@ -1065,6 +1065,22 @@ async def main():
             # Windows doesn't support add_signal_handler
             pass
 
+    async def _stop_polling(task):
+        """Stop aiogram polling and wait for its internal worker to finish."""
+        if task is None or task.done():
+            return
+        try:
+            # Signals start_polling to cancel its internal _polling task.
+            await dp.stop_polling()
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(task, timeout=10)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            pass
+        except Exception:
+            pass
+
     try:
         retry_delay = 2
         polling_task = None
@@ -1079,21 +1095,23 @@ async def main():
                         handle_signals=False,  # We handle signals ourselves
                     )
                 )
-                # Wait for either polling to complete or shutdown signal
-                done, pending = await asyncio.wait(
-                    [polling_task, asyncio.create_task(shutdown_event.wait())],
+                stop_wait = asyncio.create_task(shutdown_event.wait())
+                # Wait for either polling to finish or shutdown signal.
+                await asyncio.wait(
+                    {polling_task, stop_wait},
                     return_when=asyncio.FIRST_COMPLETED,
                 )
-                for task in pending:
-                    task.cancel()
+                if shutdown_event.is_set():
+                    await _stop_polling(polling_task)
+                    break
+                if not stop_wait.done():
+                    stop_wait.cancel()
                     try:
-                        await task
+                        await stop_wait
                     except asyncio.CancelledError:
                         pass
-                if shutdown_event.is_set():
-                    break
-                # Polling task completed (should not happen normally)
-                if polling_task in done:
+                # Polling task completed on its own.
+                if polling_task.done():
                     exc = polling_task.exception()
                     if exc:
                         raise exc
@@ -1111,12 +1129,7 @@ async def main():
                 retry_delay = min(int(retry_delay * 1.5) + 1, 30)
     finally:
         print(f"[{BRAND_NAME}] Shutting down...")
-        if polling_task and not polling_task.done():
-            polling_task.cancel()
-            try:
-                await polling_task
-            except asyncio.CancelledError:
-                pass
+        await _stop_polling(polling_task)
         if HTTP_SESSION and not HTTP_SESSION.closed:
             await HTTP_SESSION.close()
         try:
