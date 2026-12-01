@@ -285,10 +285,10 @@ async def adopt_latest_snapshot(bot: Bot) -> str:
     return await restore_database(bot, force=True)
 
 
-async def restore_database(bot: Bot) -> str:
+async def restore_database(bot: Bot, *, force: bool = False) -> str:
     """Run the restore and record the outcome for /health."""
     global LAST_RESTORE_STATUS
-    LAST_RESTORE_STATUS = await _restore_database(bot)
+    LAST_RESTORE_STATUS = await _restore_database(bot, force=force)
     return LAST_RESTORE_STATUS
 
 

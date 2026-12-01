@@ -47,6 +47,45 @@ def _check_persistence() -> None:
         assert persistence.database_has_schema(empty)
 
 
+async def _check_handoff() -> None:
+    from types import SimpleNamespace
+
+    def make_bot(pinned_id: int):
+        class _Bot:
+            async def get_chat(self, chat_id):
+                return SimpleNamespace(
+                    pinned_message=SimpleNamespace(
+                        message_id=pinned_id,
+                        document=object(),
+                        caption=persistence.BACKUP_MARKER,
+                    )
+                )
+
+        return _Bot()
+
+    previous = persistence.LAST_RESTORE_MESSAGE_ID
+    try:
+        with patch.object(persistence, "backup_configured", lambda: True):
+            # A newer pinned snapshot appearing during handoff is adopted
+            # before polling starts; the same bot instance is passed through.
+            persistence.LAST_RESTORE_MESSAGE_ID = 199
+            fake_restore = AsyncMock(return_value="restored")
+            bot = make_bot(200)
+            with patch.object(persistence, "_restore_database", new=fake_restore):
+                status = await persistence.adopt_latest_snapshot(bot)
+            assert status == "restored"
+            fake_restore.assert_awaited_once_with(bot, force=True)
+
+            # An unchanged pin is left alone; nothing is restored again.
+            fake_restore.reset_mock()
+            with patch.object(persistence, "_restore_database", new=fake_restore):
+                status = await persistence.adopt_latest_snapshot(make_bot(199))
+            assert status == "unchanged"
+            fake_restore.assert_not_awaited()
+    finally:
+        persistence.LAST_RESTORE_MESSAGE_ID = previous
+
+
 async def run_file_bot_test_suite():
     print("[TEST] Starting Kayi File to Link Bot Verification Suite...")
     await db.init_db()
@@ -360,7 +399,13 @@ async def run_file_bot_test_suite():
     _check_persistence()
     print("  [PASS] 15. SQLite snapshot creates a valid, restorable database; empty initialized DBs accepted and corrupt files rejected.")
 
-    print("\n[SUMMARY] ALL 15/15 Kayi File to Link Bot Tests PASSED successfully!\n")
+    # --------------------------------------------------------------------------
+    # 16. Deploy handoff adopts a newer pinned snapshot before polling starts
+    # --------------------------------------------------------------------------
+    await _check_handoff()
+    print("  [PASS] 16. Deploy handoff adopts a newer pinned snapshot; unchanged pins are left alone.")
+
+    print("\n[SUMMARY] ALL 16/16 Kayi File to Link Bot Tests PASSED successfully!\n")
 
 if __name__ == "__main__":
     asyncio.run(run_file_bot_test_suite())

@@ -88,7 +88,7 @@ the dashboard and deploy logs are not accessible from here.
 
 ## Verified locally
 
-- Full suite: `15 passed` (`python test_file_bot.py`).
+- Full suite: `16 passed` (`python test_file_bot.py`).
 - Simulations: `/health` returns `200` when only MTProto is unavailable,
   `503` when the database fails, and responds in ~2 s when the MTProto probe
   hangs. Restart notes are consumed exactly once and removed. Snapshot
