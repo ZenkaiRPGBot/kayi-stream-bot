@@ -5,7 +5,7 @@ services:
     plan: free
     region: frankfurt
     autoDeploy: true
-    maxShutdownDelaySeconds: 30
+    maxShutdownDelaySeconds: 60
     buildCommand: pip install --no-cache-dir -r requirements.txt
     startCommand: python -u bot.py
     healthCheckPath: /health
@@ -36,3 +36,11 @@ services:
         value: "60"
       - key: SELF_PING_INTERVAL
         value: "240"
+      # Render's free filesystem is ephemeral. Keep a pinned SQLite snapshot in
+      # the private log channel and restore it on startup.
+      - key: DB_BACKUP_ENABLED
+        value: "true"
+      - key: DB_BACKUP_INTERVAL_SECONDS
+        value: "120"
+      - key: DB_HANDOFF_SECONDS
+        value: "130"

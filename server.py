@@ -4,9 +4,11 @@ import math
 import mimetypes
 import re
 import json
+import time
 from datetime import datetime, timezone
 import aiosqlite
 import aiohttp
+import psutil
 from aiohttp import web
 
 import subprocess
@@ -16,6 +18,7 @@ from config import (
     ENABLE_SELF_PING, SELF_PING_INITIAL_DELAY, SELF_PING_INTERVAL
 )
 import database as db
+import persistence
 import tracks
 
 mimetypes.init()
@@ -28,6 +31,53 @@ from streamer import FastByteStreamer
 # Pyrogram MTProto Client & FastByteStreamer for unlimited streaming
 pyrogram_client = None
 byte_streamer: FastByteStreamer | None = None
+
+# Self-ping observability and supervision
+_keepalive_task: asyncio.Task | None = None
+_self_ping_task: asyncio.Task | None = None
+# False until db.init_db() and the restore path have completed. Render's
+# deployment health check must fail while uninitialized, then go back to
+# liveness-only behavior so transient dependency failures never restart us.
+APP_INITIALIZED = False
+self_ping_state = {
+    "enabled": ENABLE_SELF_PING,
+    "configured": False,
+    "url": "",
+    "task_alive": False,
+    "restarts": 0,
+    "attempts": 0,
+    "successes": 0,
+    "failures": 0,
+    "last_attempt_at": None,
+    "last_status": None,
+    "last_error": "",
+    "interval_seconds": SELF_PING_INTERVAL,
+}
+
+
+def _iso(timestamp: float | None) -> str | None:
+    if not timestamp:
+        return None
+    return datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
+
+
+def _valid_ping_url(url: str) -> bool:
+    if not url:
+        return False
+    from urllib.parse import urlparse
+
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def get_rss_mb() -> float | None:
+    try:
+        return round(psutil.Process().memory_info().rss / (1024 * 1024), 1)
+    except Exception:
+        return None
 
 def get_current_git_commit() -> str:
     """Retrieves current short commit hash for deploy verification."""
@@ -209,25 +259,44 @@ async def handle_api_file_info(request: web.Request) -> web.Response:
         }
     })
 
-async def handle_health(request: web.Request) -> web.Response:
-    # Check database connectivity. Bound the probe so a slow disk cannot consume
-    # Render's health-check deadline.
-    db_ok = False
+async def _probe_database():
     try:
         stats = await asyncio.wait_for(db.get_global_stats(), timeout=2.0)
-        db_ok = True
+        return True, stats
     except Exception:
-        stats = {"total_files": 0, "active_links": 0, "active_bytes": 0, "total_downloads": 0, "total_bytes": 0}
+        return False, {
+            "total_files": 0,
+            "active_links": 0,
+            "active_bytes": 0,
+            "total_downloads": 0,
+            "total_bytes": 0,
+        }
 
-    # Check MTProto connectivity. The probe must finish well inside the
-    # health-check deadline; a hung Telegram request must not block the response.
-    mtproto_ok = False
-    if pyrogram_client is not None:
-        try:
-            me = await asyncio.wait_for(pyrogram_client.get_me(), timeout=2.0)
-            mtproto_ok = me is not None
-        except Exception:
-            mtproto_ok = False
+
+async def _probe_mtproto() -> bool:
+    if pyrogram_client is None:
+        return False
+    try:
+        me = await asyncio.wait_for(pyrogram_client.get_me(), timeout=2.0)
+        return me is not None
+    except Exception:
+        return False
+
+
+async def handle_health(request: web.Request) -> web.Response:
+    # Deployment gate: do not let Render promote a replacement whose database
+    # has not been restored/initialized yet. After initialization this becomes
+    # liveness-only and always returns 200, so a transient Telegram or database
+    # problem cannot cause a restart loop.
+    if not APP_INITIALIZED:
+        return web.json_response(
+            {"status": "starting", "service": "kayi-stream-bot"},
+            status=503,
+        )
+    db_result, mtproto_ok = await asyncio.gather(
+        _probe_database(), _probe_mtproto()
+    )
+    db_ok, stats = db_result
 
     now = datetime.now(IST)
     uptime_sec = int((now - BOT_START_TIME).total_seconds())
@@ -235,25 +304,49 @@ async def handle_health(request: web.Request) -> web.Response:
     hours, mins = divmod(mins, 60)
     uptime_str = f"{hours}h {mins}m {secs}s" if hours else f"{mins}m {secs}s"
 
-    # Determine overall health status.
-    # Only a database failure is treated as unhealthy (503) because it prevents the
-    # service from serving links and an instance restart may recover it. MTProto is
-    # an external dependency: report it as degraded but keep HTTP 200 so a transient
-    # Telegram outage cannot cause Render to enter a restart loop.
-    healthy = db_ok
-    status = "healthy" if (db_ok and mtproto_ok) else "degraded"
+    ping_state = dict(self_ping_state)
+    supervisor = _keepalive_task
+    child = _self_ping_task
+    ping_state["task_alive"] = bool(
+        (supervisor and not supervisor.done()) or (child and not child.done())
+    )
+    ping_state["last_attempt_at"] = _iso(ping_state.get("last_attempt_at"))
 
     return web.json_response({
-        "status": status,
+        "status": "healthy" if (db_ok and mtproto_ok) else "degraded",
         "service": "kayi-stream-bot",
         "commit": get_current_git_commit(),
         "uptime": uptime_str,
         "mtproto_active": mtproto_ok,
         "fast_streamer_active": byte_streamer is not None,
         "database_ok": db_ok,
+        "rss_mb": get_rss_mb(),
+        "self_ping": ping_state,
+        "persistence": {
+            "restore_status": persistence.LAST_RESTORE_STATUS,
+            "restore_message_id": persistence.LAST_RESTORE_MESSAGE_ID,
+            "last_backup_at": _iso(persistence.LAST_BACKUP_AT),
+            "last_backup_ok": persistence.LAST_BACKUP_OK,
+        },
         "timestamp": datetime.now(timezone.utc).isoformat(),
-        "stats": stats
-    }, status=200 if healthy else 503)
+        "stats": stats,
+    }, status=200)
+
+
+async def handle_ready(request: web.Request) -> web.Response:
+    if not APP_INITIALIZED:
+        return web.json_response(
+            {"status": "starting", "service": "kayi-stream-bot"},
+            status=503,
+        )
+    db_ok, stats = await _probe_database()
+    return web.json_response({
+        "status": "ready" if db_ok else "degraded",
+        "service": "kayi-stream-bot",
+        "database_ok": db_ok,
+        "stats": stats,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }, status=200 if db_ok else 503)
 
 async def handle_watch(request: web.Request) -> web.Response:
     identifier = request.match_info.get("identifier")
@@ -571,24 +664,96 @@ async def handle_media_transfer(request: web.Request, is_download: bool) -> web.
     return web.Response(text="Streaming pipeline unavailable for this file size.", status=503)
 
 async def ping_self_loop():
+    target_url = self_ping_state["url"]
+    headers = {"User-Agent": "KayiStream-KeepAlive/1.0"}
+    await asyncio.sleep(SELF_PING_INITIAL_DELAY)
+    async with aiohttp.ClientSession(headers=headers) as session:
+        while True:
+            self_ping_state["attempts"] += 1
+            self_ping_state["last_attempt_at"] = time.time()
+            try:
+                async with session.get(
+                    target_url, timeout=aiohttp.ClientTimeout(total=15)
+                ) as resp:
+                    self_ping_state["last_status"] = resp.status
+                    if 200 <= resp.status < 400:
+                        self_ping_state["successes"] += 1
+                        self_ping_state["last_error"] = ""
+                    else:
+                        self_ping_state["failures"] += 1
+                        self_ping_state["last_error"] = f"HTTP {resp.status}"
+                    print(f"[keep_alive] Self-ping status: {resp.status}")
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self_ping_state["failures"] += 1
+                self_ping_state["last_error"] = type(e).__name__
+                print(f"[keep_alive] Self-ping failed: {e}")
+            await asyncio.sleep(SELF_PING_INTERVAL)
+
+
+async def keepalive_supervisor():
+    """Restart the self-ping loop if it exits unexpectedly."""
+    global _self_ping_task
+    while True:
+        _self_ping_task = asyncio.create_task(ping_self_loop())
+        try:
+            await _self_ping_task
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            self_ping_state["last_error"] = f"supervisor: {type(exc).__name__}"
+            print(f"[keep_alive] Self-ping task crashed: {exc}")
+        self_ping_state["restarts"] += 1
+        print("[keep_alive] Self-ping stopped unexpectedly; restarting in 5s")
+        await asyncio.sleep(5)
+
+
+async def stop_keepalive():
+    global _keepalive_task, _self_ping_task
+    supervisor = _keepalive_task
+    _keepalive_task = None
+    if supervisor and not supervisor.done():
+        supervisor.cancel()
+        try:
+            await supervisor
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+    child = _self_ping_task
+    _self_ping_task = None
+    if child and not child.done():
+        child.cancel()
+        try:
+            await child
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
+
+
+async def start_keepalive():
+    global _keepalive_task
     if not ENABLE_SELF_PING:
         print("[keep_alive] Self-ping disabled (ENABLE_SELF_PING=false)")
         return
     if not PING_URL:
+        self_ping_state["last_error"] = "missing_ping_url"
         print("[keep_alive] Self-ping skipped: PING_URL not configured")
         return
     target_url = PING_URL.rstrip("/") + "/health"
-    print(f"[keep_alive] Self-ping active! Target: {target_url} (interval={SELF_PING_INTERVAL}s)")
-    await asyncio.sleep(SELF_PING_INITIAL_DELAY)
-    headers = {"User-Agent": "KayiStream-KeepAlive/1.0"}
-    async with aiohttp.ClientSession(headers=headers) as session:
-        while True:
-            try:
-                async with session.get(target_url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
-                    print(f"[keep_alive] Self-ping status: {resp.status}")
-            except Exception as e:
-                print(f"[keep_alive] Self-ping failed: {e}")
-            await asyncio.sleep(SELF_PING_INTERVAL)
+    if not _valid_ping_url(target_url):
+        self_ping_state["last_error"] = "invalid_ping_url"
+        print(f"[keep_alive] Self-ping skipped: invalid URL {target_url!r}")
+        return
+    self_ping_state["configured"] = True
+    self_ping_state["url"] = target_url
+    print(
+        f"[keep_alive] Self-ping active! Target: {target_url} "
+        f"(interval={SELF_PING_INTERVAL}s)"
+    )
+    _keepalive_task = asyncio.create_task(keepalive_supervisor())
 
 async def start_server():
     # Initialize MTProto Pyrogram client
@@ -599,6 +764,7 @@ async def start_server():
     app.router.add_get("/app", handle_root)
     app.router.add_get("/webapp", handle_root)
     app.router.add_get("/health", handle_health)
+    app.router.add_get("/ready", handle_ready)
     
     # Static files route for player.css, player.js, dashboard.js
     app.router.add_static("/static", path=STATIC_DIR, name="static")
@@ -628,9 +794,16 @@ async def start_server():
     app.router.add_route("OPTIONS", "/api/{tail:.*}", handle_options_cors)
 
     runner = web.AppRunner(app)
+
+    async def _cleanup(_app):
+        await stop_keepalive()
+
+    # aiohttp freezes the signal lists during setup, so register before setup().
+    app.on_cleanup.append(_cleanup)
+
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
     print(f"[server] Streaming server listening on port {PORT}")
-    asyncio.create_task(ping_self_loop())
+    await start_keepalive()
     return runner

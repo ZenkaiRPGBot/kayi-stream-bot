@@ -8,11 +8,44 @@ from aiogram.exceptions import TelegramBadRequest
 
 import config
 import database as db
+import persistence
 import bot as bot_module
 from fsub import (
     FSubCache, check_channel_membership, FSubMiddleware,
     FSUB_PROMPT_TEXT, build_fsub_keyboard
 )
+
+def _check_persistence() -> None:
+    import sqlite3
+    import tempfile
+    from contextlib import closing
+
+    with tempfile.TemporaryDirectory(prefix="kayi-persist-") as tmp_dir:
+        source = os.path.join(tmp_dir, "source.db")
+        snapshot = os.path.join(tmp_dir, "snapshot.db")
+        with closing(sqlite3.connect(source)) as conn:
+            conn.execute("CREATE TABLE files (id INTEGER PRIMARY KEY, name TEXT)")
+            conn.execute("INSERT INTO files (name) VALUES ('demo.mkv')")
+            conn.commit()
+
+        persistence._snapshot_sync(source, snapshot)
+        assert persistence._is_valid_database(snapshot)
+        with closing(sqlite3.connect(snapshot)) as conn:
+            assert conn.execute("SELECT name FROM files").fetchone()[0] == "demo.mkv"
+
+        bogus = os.path.join(tmp_dir, "bogus.db")
+        with open(bogus, "wb") as f:
+            f.write(b"not a database")
+        assert not persistence._is_valid_database(bogus)
+        assert not persistence.database_has_schema(bogus)
+
+        empty = os.path.join(tmp_dir, "empty.db")
+        with closing(sqlite3.connect(empty)) as conn:
+            conn.execute("CREATE TABLE files (id INTEGER PRIMARY KEY, name TEXT)")
+            conn.commit()
+        # An initialized but empty database is usable and must still be backed up.
+        assert persistence.database_has_schema(empty)
+
 
 async def run_file_bot_test_suite():
     print("[TEST] Starting Kayi File to Link Bot Verification Suite...")
@@ -321,7 +354,13 @@ async def run_file_bot_test_suite():
     assert "applySubtitleCustomization" in js
     print("  [PASS] 14. Web Player UI Preferences visibility and mobile responsiveness regression checks verified.")
 
-    print("\n[SUMMARY] ALL 14/14 Kayi File to Link Bot Tests PASSED successfully!\n")
+    # --------------------------------------------------------------------------
+    # 15. Durable SQLite snapshot/validation
+    # --------------------------------------------------------------------------
+    _check_persistence()
+    print("  [PASS] 15. SQLite snapshot creates a valid, restorable database; empty initialized DBs accepted and corrupt files rejected.")
+
+    print("\n[SUMMARY] ALL 15/15 Kayi File to Link Bot Tests PASSED successfully!\n")
 
 if __name__ == "__main__":
     asyncio.run(run_file_bot_test_suite())

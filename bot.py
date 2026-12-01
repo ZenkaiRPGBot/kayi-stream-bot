@@ -25,7 +25,10 @@ from config import (
     WELCOME_VIDEO_FILE_ID,
     LINK_EXPIRY_HOURS, API_ID, API_HASH, IST, get_server_url
 )
+import config
 import database as db
+import persistence
+import server as server_module
 from server import start_server, format_file_size, get_media_category
 from fsub import (
     FSubMiddleware, check_channel_membership,
@@ -37,6 +40,7 @@ dp.message.outer_middleware(FSubMiddleware())
 dp.callback_query.outer_middleware(FSubMiddleware())
 
 HTTP_SESSION: aiohttp.ClientSession | None = None
+_shutdown_event: asyncio.Event | None = None
 
 # ==============================================================================
 # SYSTEM & METRICS HELPERS
@@ -291,6 +295,7 @@ async def setup_bot_commands(bot: Bot):
         BotCommand(command="files", description="[Admin] Browse all system files"),
         BotCommand(command="stats", description="[Admin] Service metrics & storage"),
         BotCommand(command="usage", description="[Admin] Live RAM & CPU hardware load"),
+        BotCommand(command="backup", description="[Admin] Snapshot the database now"),
         BotCommand(command="restart", description="[Admin] Safe restart streaming service")
     ]
     try:
@@ -619,6 +624,26 @@ async def cmd_ping(message: types.Message, bot: Bot):
     )
     await message.reply(text, parse_mode=ParseMode.HTML)
 
+@dp.message(Command("backup"))
+async def cmd_backup(message: types.Message, bot: Bot):
+    if message.from_user.id != OWNER_ID:
+        await message.reply("Access restricted to bot owner.")
+        return
+    if not persistence.backup_configured():
+        await message.reply(
+            "Database backup is disabled. Set DB_BACKUP_ENABLED=true and "
+            "DB_BACKUP_CHAT_ID."
+        )
+        return
+    ok = await persistence.backup_database(bot)
+    await message.reply(
+        "Database snapshot pinned in the backup chat."
+        if ok
+        else "Snapshot failed or the database exceeds Telegram's 20 MB download limit. "
+        "Check the logs."
+    )
+
+
 @dp.message(Command("stats"))
 @dp.message(Command("usage"))
 async def cmd_stats(message: types.Message, bot: Bot):
@@ -651,11 +676,16 @@ async def cmd_restart(message: types.Message, bot: Bot):
     except Exception:
         pass
     await message.reply("<b>Restarting streaming server...</b>", parse_mode=ParseMode.HTML)
-    if HTTP_SESSION and not HTTP_SESSION.closed:
-        await HTTP_SESSION.close()
-    await bot.session.close()
-    # Exit gracefully; Render will restart the service
-    os._exit(0)
+
+    async def _delayed_shutdown():
+        # Let the polling loop fetch the next batch, which confirms this update
+        # to Telegram; otherwise the /restart update would be redelivered and
+        # restart the process again in a loop.
+        await asyncio.sleep(5)
+        if _shutdown_event is not None:
+            _shutdown_event.set()
+
+    asyncio.create_task(_delayed_shutdown())
 
 # ==============================================================================
 # CALLBACK QUERY HANDLERS
@@ -1024,12 +1054,39 @@ async def handle_media_file(message: types.Message):
 # ==============================================================================
 
 async def main():
-    global HTTP_SESSION
+    global HTTP_SESSION, _shutdown_event
     if not BOT_TOKEN:
         print("\nERROR: BOT_TOKEN is missing in .env!\n")
         sys.exit(1)
 
     print(f"Launching {BRAND_NAME} Bot...")
+
+    bot = Bot(token=BOT_TOKEN)
+
+    # Start the HTTP server first so /health can gate the deploy. It stays 503
+    # (see APP_INITIALIZED) until the database is restored and initialized, so
+    # Render does not promote a replacement that cannot serve links.
+    server_runner = await start_server()
+
+    # Render's free filesystem is ephemeral: stream.db is lost on every
+    # spin-down, restart, or redeploy. Restore the pinned Telegram snapshot
+    # before creating the schema so links survive a restart.
+    restore_status = await persistence.restore_with_retries(bot)
+    if restore_status == "restored":
+        print("[db] Restored database from the Telegram backup snapshot.")
+    elif restore_status == "error":
+        # Do not start with a fresh database here: the next snapshot would
+        # overwrite the only recovery point in Telegram.
+        try:
+            await bot.session.close()
+        finally:
+            raise RuntimeError(
+                "could not restore the database snapshot after retries; "
+                "refusing to start with a fresh database"
+            )
+    elif restore_status == "missing":
+        print("[db] No database snapshot found; starting with a fresh database.")
+
     await db.init_db()
 
     # Clean expired records on startup
@@ -1037,20 +1094,45 @@ async def main():
     if cleaned > 0:
         print(f"[db] Cleaned {cleaned} expired files on startup.")
 
-    # Start streaming server with MTProto
-    server_runner = await start_server()
+    # /health becomes 200 here, so Render switches traffic and stops the old
+    # instance (SIGTERM ~60 s later). Wait for its final snapshot, then adopt it
+    # before polling starts: no update handler can write in the meantime.
+    server_module.APP_INITIALIZED = True
+    if restore_status == "restored" and config.DB_HANDOFF_SECONDS > 0:
+        print(
+            f"[db] Handoff: waiting {config.DB_HANDOFF_SECONDS}s for the previous "
+            f"instance's final snapshot..."
+        )
+        await asyncio.sleep(config.DB_HANDOFF_SECONDS)
+        handoff = "error"
+        for attempt in range(1, 4):
+            handoff = await persistence.adopt_latest_snapshot(bot)
+            if handoff != "error":
+                break
+            print(f"[backup] Handoff attempt {attempt}/3 failed; retrying")
+            await asyncio.sleep(5)
+        if handoff == "restored":
+            await db.init_db()
+            cleaned = await db.cleanup_expired_files()
+            print("[db] Adopted the previous instance's final snapshot.")
+        elif handoff == "error":
+            print(
+                "[db] WARNING: could not adopt a newer snapshot; continuing with "
+                "the earlier one. Run /backup before future deploys."
+            )
 
     # Shared HTTP ClientSession
     HTTP_SESSION = aiohttp.ClientSession()
 
-    bot = Bot(token=BOT_TOKEN)
     await setup_bot_commands(bot)
     await send_restart_notification(bot)
+    backup_task = asyncio.create_task(persistence.backup_loop(bot))
 
     print(f"{BRAND_NAME} Bot active. Serving requests with zero-disk RAM chunk streaming.")
 
     # Graceful shutdown coordination
-    shutdown_event = asyncio.Event()
+    _shutdown_event = asyncio.Event()
+    shutdown_event = _shutdown_event
 
     def _signal_handler():
         print(f"[{BRAND_NAME}] Shutdown signal received")
@@ -1072,14 +1154,15 @@ async def main():
         try:
             # Signals start_polling to cancel its internal _polling task. Bound the
             # wait too: aiogram waits on its shutdown signal here, so a stalled
-            # shutdown callback must not block cleanup forever.
-            await asyncio.wait_for(dp.stop_polling(), timeout=10)
+            # shutdown callback must not block cleanup forever. Together these
+            # waits fit inside the platform shutdown budget.
+            await asyncio.wait_for(dp.stop_polling(), timeout=5)
         except (asyncio.TimeoutError, asyncio.CancelledError):
             pass
         except Exception:
             pass
         try:
-            await asyncio.wait_for(task, timeout=10)
+            await asyncio.wait_for(task, timeout=5)
         except (asyncio.TimeoutError, asyncio.CancelledError):
             pass
         except Exception:
@@ -1097,6 +1180,11 @@ async def main():
                         bot,
                         allowed_updates=dp.resolve_used_update_types(),
                         handle_signals=False,  # We handle signals ourselves
+                        # Sequential handlers keep database writes serialized.
+                        # stop_polling() cancels the in-flight handler; its
+                        # update is unconfirmed and Telegram redelivers it.
+                        # Trade-off: a slow handler delays other users.
+                        handle_as_tasks=False,
                     )
                 )
                 stop_wait = asyncio.create_task(shutdown_event.wait())
@@ -1133,7 +1221,25 @@ async def main():
                 retry_delay = min(int(retry_delay * 1.5) + 1, 30)
     finally:
         print(f"[{BRAND_NAME}] Shutting down...")
+        if backup_task and not backup_task.done():
+            backup_task.cancel()
+            try:
+                await backup_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        # Stop accepting updates first. Handlers run sequentially, and
+        # stop_polling() cancels the in-flight one; its update is not confirmed
+        # and Telegram redelivers it after restart. Give cancellation a moment
+        # to unwind before snapshotting so no handler commits during the copy.
         await _stop_polling(polling_task)
+        await asyncio.sleep(0.5)
+        # Best-effort final snapshot so the most recent links survive a restart.
+        # Keep this bounded: the platform kills the process after the shutdown
+        # deadline configured in render.yaml.
+        try:
+            await asyncio.wait_for(persistence.backup_database(bot), timeout=20)
+        except Exception as exc:
+            print(f"[backup] Final snapshot skipped: {exc}")
         if HTTP_SESSION and not HTTP_SESSION.closed:
             await HTTP_SESSION.close()
         try:

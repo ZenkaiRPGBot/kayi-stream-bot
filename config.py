@@ -68,6 +68,24 @@ ENABLE_SELF_PING = os.getenv("ENABLE_SELF_PING", "true").lower() in ("1", "true"
 SELF_PING_INITIAL_DELAY = float(os.getenv("SELF_PING_INITIAL_DELAY", "60"))
 SELF_PING_INTERVAL = float(os.getenv("SELF_PING_INTERVAL", "240"))
 
+# Durable SQLite backup: Render's free filesystem is ephemeral, so the local
+# stream.db is lost on every spin-down/restart/redeploy. When enabled, the bot
+# keeps one pinned database snapshot in a Telegram chat and restores it on
+# startup if the local database is missing or empty.
+DB_BACKUP_ENABLED = os.getenv("DB_BACKUP_ENABLED", "true").lower() in ("1", "true", "yes")
+try:
+    DB_BACKUP_CHAT_ID = int(os.getenv("DB_BACKUP_CHAT_ID", LOG_CHANNEL_ID or "0"))
+except ValueError:
+    DB_BACKUP_CHAT_ID = 0
+DB_BACKUP_INTERVAL_SECONDS = int(os.getenv("DB_BACKUP_INTERVAL_SECONDS", "120"))
+# After the replacement is healthy (so Render switches traffic and the old
+# instance receives SIGTERM), wait for the old instance's final snapshot to be
+# pinned, then adopt it before polling starts. DB_HANDOFF_SECONDS=0 disables.
+DB_HANDOFF_SECONDS = int(os.getenv("DB_HANDOFF_SECONDS", "130"))
+# Escape hatch: when a pinned message exists but is not a database snapshot,
+# refuse to start fresh unless the operator explicitly allows it.
+DB_ALLOW_FRESH_START = os.getenv("DB_ALLOW_FRESH_START", "false").lower() in ("1", "true", "yes")
+
 # Link expiration (in hours)
 LINK_EXPIRY_HOURS = 24
 RATE_LIMIT_FILES_PER_MINUTE = 5
