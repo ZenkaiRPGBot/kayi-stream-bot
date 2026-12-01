@@ -63,6 +63,11 @@ PING_URL = os.getenv("PING_URL") or os.getenv("RENDER_EXTERNAL_URL")
 if not PING_URL and os.getenv("SPACE_HOST"):
     PING_URL = f"https://{os.getenv('SPACE_HOST')}"
 
+# Self-ping keep-alive for Render free tier
+ENABLE_SELF_PING = os.getenv("ENABLE_SELF_PING", "true").lower() in ("1", "true", "yes")
+SELF_PING_INITIAL_DELAY = float(os.getenv("SELF_PING_INITIAL_DELAY", "60"))
+SELF_PING_INTERVAL = float(os.getenv("SELF_PING_INTERVAL", "240"))
+
 # Link expiration (in hours)
 LINK_EXPIRY_HOURS = 24
 RATE_LIMIT_FILES_PER_MINUTE = 5

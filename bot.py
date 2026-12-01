@@ -5,6 +5,7 @@ import secrets
 import html
 import subprocess
 import asyncio
+import signal
 from datetime import datetime
 import aiohttp
 import psutil
@@ -633,11 +634,28 @@ async def cmd_restart(message: types.Message, bot: Bot):
     if message.from_user.id != OWNER_ID:
         await message.reply("Access denied. Owner only.")
         return
+    # Extract reason from command args
+    reason = ""
+    if message.text:
+        parts = message.text.strip().split(maxsplit=1)
+        if len(parts) > 1:
+            reason = parts[1].strip()
+    # Write restart reason for notification on next startup
+    reason_file = os.path.join(os.path.dirname(__file__), "restart_reason.txt")
+    try:
+        with open(reason_file, "w", encoding="utf-8") as f:
+            if reason:
+                f.write(f"Manual restart: {reason}")
+            else:
+                f.write("Manual restart requested by owner")
+    except Exception:
+        pass
     await message.reply("<b>Restarting streaming server...</b>", parse_mode=ParseMode.HTML)
     if HTTP_SESSION and not HTTP_SESSION.closed:
         await HTTP_SESSION.close()
     await bot.session.close()
-    os.execv(sys.executable, [sys.executable] + sys.argv)
+    # Exit gracefully; Render will restart the service
+    os._exit(0)
 
 # ==============================================================================
 # CALLBACK QUERY HANDLERS
@@ -1030,26 +1048,86 @@ async def main():
     await send_restart_notification(bot)
 
     print(f"{BRAND_NAME} Bot active. Serving requests with zero-disk RAM chunk streaming.")
+
+    # Graceful shutdown coordination
+    shutdown_event = asyncio.Event()
+
+    def _signal_handler():
+        print(f"[{BRAND_NAME}] Shutdown signal received")
+        shutdown_event.set()
+
+    # Register signal handlers for graceful shutdown
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            loop.add_signal_handler(sig, _signal_handler)
+        except NotImplementedError:
+            # Windows doesn't support add_signal_handler
+            pass
+
     try:
         retry_delay = 2
-        handle_signals = (sys.platform != "win32")
-        while True:
+        polling_task = None
+
+        while not shutdown_event.is_set():
             try:
-                print(f"[{BRAND_NAME}] Polling Telegram updates (handle_signals={handle_signals})...")
-                await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types(), handle_signals=handle_signals)
-                break
-            except (asyncio.CancelledError, KeyboardInterrupt):
-                print(f"[{BRAND_NAME}] Polling stopped safely.")
+                print(f"[{BRAND_NAME}] Polling Telegram updates...")
+                polling_task = asyncio.create_task(
+                    dp.start_polling(
+                        bot,
+                        allowed_updates=dp.resolve_used_update_types(),
+                        handle_signals=False,  # We handle signals ourselves
+                    )
+                )
+                # Wait for either polling to complete or shutdown signal
+                done, pending = await asyncio.wait(
+                    [polling_task, asyncio.create_task(shutdown_event.wait())],
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+                if shutdown_event.is_set():
+                    break
+                # Polling task completed (should not happen normally)
+                if polling_task in done:
+                    exc = polling_task.exception()
+                    if exc:
+                        raise exc
+                    break
+            except asyncio.CancelledError:
                 break
             except Exception as e:
+                if shutdown_event.is_set():
+                    break
                 print(f"[{BRAND_NAME}] Polling hiccup: {e}. Resuming in {retry_delay}s...")
-                await asyncio.sleep(retry_delay)
+                try:
+                    await asyncio.wait_for(shutdown_event.wait(), timeout=retry_delay)
+                except asyncio.TimeoutError:
+                    pass
                 retry_delay = min(int(retry_delay * 1.5) + 1, 30)
     finally:
+        print(f"[{BRAND_NAME}] Shutting down...")
+        if polling_task and not polling_task.done():
+            polling_task.cancel()
+            try:
+                await polling_task
+            except asyncio.CancelledError:
+                pass
         if HTTP_SESSION and not HTTP_SESSION.closed:
             await HTTP_SESSION.close()
-        await bot.session.close()
-        await server_runner.cleanup()
+        try:
+            await bot.session.close()
+        except Exception:
+            pass
+        try:
+            await server_runner.cleanup()
+        except Exception:
+            pass
+        print(f"[{BRAND_NAME}] Shutdown complete.")
 
 if __name__ == "__main__":
     try:

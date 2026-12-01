@@ -12,7 +12,8 @@ from aiohttp import web
 import subprocess
 from config import (
     BOT_TOKEN, OWNER_ID, LOG_CHANNEL_ID, API_ID, API_HASH,
-    PORT, PING_URL, BRAND_NAME, CHANNEL_USERNAME, IST, BOT_START_TIME, get_server_url
+    PORT, PING_URL, BRAND_NAME, CHANNEL_USERNAME, IST, BOT_START_TIME, get_server_url,
+    ENABLE_SELF_PING, SELF_PING_INITIAL_DELAY, SELF_PING_INTERVAL
 )
 import database as db
 import tracks
@@ -209,23 +210,48 @@ async def handle_api_file_info(request: web.Request) -> web.Response:
     })
 
 async def handle_health(request: web.Request) -> web.Response:
-    stats = await db.get_global_stats()
+    # Check database connectivity
+    db_ok = False
+    try:
+        stats = await db.get_global_stats()
+        db_ok = True
+    except Exception:
+        stats = {"total_files": 0, "active_links": 0, "active_bytes": 0, "total_downloads": 0, "total_bytes": 0}
+
+    # Check MTProto connectivity
+    mtproto_ok = False
+    if pyrogram_client is not None:
+        try:
+            me = await pyrogram_client.get_me()
+            mtproto_ok = me is not None
+        except Exception:
+            mtproto_ok = False
+
     now = datetime.now(IST)
     uptime_sec = int((now - BOT_START_TIME).total_seconds())
     mins, secs = divmod(uptime_sec, 60)
     hours, mins = divmod(mins, 60)
     uptime_str = f"{hours}h {mins}m {secs}s" if hours else f"{mins}m {secs}s"
 
+    # Determine overall health status.
+    # Only a database failure is treated as unhealthy (503) because it prevents the
+    # service from serving links and an instance restart may recover it. MTProto is
+    # an external dependency: report it as degraded but keep HTTP 200 so a transient
+    # Telegram outage cannot cause Render to enter a restart loop.
+    healthy = db_ok
+    status = "healthy" if (db_ok and mtproto_ok) else "degraded"
+
     return web.json_response({
-        "status": "healthy",
+        "status": status,
         "service": "kayi-stream-bot",
         "commit": get_current_git_commit(),
         "uptime": uptime_str,
-        "mtproto_active": pyrogram_client is not None,
+        "mtproto_active": mtproto_ok,
         "fast_streamer_active": byte_streamer is not None,
+        "database_ok": db_ok,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "stats": stats
-    })
+    }, status=200 if healthy else 503)
 
 async def handle_watch(request: web.Request) -> web.Response:
     identifier = request.match_info.get("identifier")
@@ -543,11 +569,15 @@ async def handle_media_transfer(request: web.Request, is_download: bool) -> web.
     return web.Response(text="Streaming pipeline unavailable for this file size.", status=503)
 
 async def ping_self_loop():
+    if not ENABLE_SELF_PING:
+        print("[keep_alive] Self-ping disabled (ENABLE_SELF_PING=false)")
+        return
     if not PING_URL:
+        print("[keep_alive] Self-ping skipped: PING_URL not configured")
         return
     target_url = PING_URL.rstrip("/") + "/health"
-    print(f"[keep_alive] Self-ping active! Target: {target_url} (every 4 minutes)")
-    await asyncio.sleep(20)
+    print(f"[keep_alive] Self-ping active! Target: {target_url} (interval={SELF_PING_INTERVAL}s)")
+    await asyncio.sleep(SELF_PING_INITIAL_DELAY)
     headers = {"User-Agent": "KayiStream-KeepAlive/1.0"}
     async with aiohttp.ClientSession(headers=headers) as session:
         while True:
@@ -556,7 +586,7 @@ async def ping_self_loop():
                     print(f"[keep_alive] Self-ping status: {resp.status}")
             except Exception as e:
                 print(f"[keep_alive] Self-ping failed: {e}")
-            await asyncio.sleep(240)
+            await asyncio.sleep(SELF_PING_INTERVAL)
 
 async def start_server():
     # Initialize MTProto Pyrogram client
