@@ -59,14 +59,20 @@ the dashboard and deploy logs are not accessible from here.
   is recommended.
 - **Deploy handoff is coordinated through the pinned snapshot.** `/health`
   returns `503` until the replacement has restored and initialized its database.
-  Render then switches traffic and sends `SIGTERM` to the old instance (~60 s
-  later). Before polling starts, the replacement waits `DB_HANDOFF_SECONDS`
-  (default 130 s), checks whether the old instance pinned a newer final snapshot,
-  and adopts it if so. Polling (and therefore all database writes) starts only
-  afterwards, so the handoff snapshot is never overwritten by new writes. Run
-  `/backup` before a planned deploy as an extra guaranteed recovery point.
-  Set `DB_HANDOFF_SECONDS=0` to skip the wait (faster cold start, larger deploy
-  gap). A persistent disk (paid plan) removes the limitation entirely.
+  Deployment health is separate from the mutation gate: new HTTP database
+  mutations are rejected and in-flight ones drained while reconciling. Render
+  then switches traffic and sends `SIGTERM` to the old instance (~60 s later).
+  Before polling starts, the replacement waits `DB_HANDOFF_SECONDS` (default
+  130 s), checks whether the old instance pinned a newer final snapshot, and
+  adopts it if so. Polling (and therefore all database writes) starts only
+  afterwards, so the handoff snapshot is never overwritten by new writes.
+  Runs whenever durable backup is configured, including when nothing was
+  restored yet. If reconciliation still fails after 3 attempts, startup stops
+  **without publishing a backup**, so an earlier snapshot cannot be re-pinned
+  over a newer one. Run `/backup` before a planned deploy as an extra
+  guaranteed recovery point. Set `DB_HANDOFF_SECONDS=0` to skip the wait
+  (faster cold start, larger deploy gap). A persistent disk (paid plan) removes
+  the limitation entirely.
 - **Shutdown snapshots are ordered after polling stops.** Polling runs with
   sequential handler execution (`handle_as_tasks=False`), which also keeps
   database writes serialized. `stop_polling()` cancels the in-flight handler;
@@ -78,7 +84,9 @@ the dashboard and deploy logs are not accessible from here.
   successful backups that could never be restored. If `stream.db` approaches
   that size, reduce `LINK_EXPIRY_HOURS` or prune expired rows.
 - **Graceful shutdown.** `SIGTERM`/`SIGINT` stop polling (bounded), cancel the
-  backup loop, snapshot, then close HTTP/bot/server resources.
+  backup loop, block new HTTP database mutations and drain in-flight ones, stop
+  accepting HTTP requests, snapshot, then close the HTTP/bot sessions. Nothing
+  can mutate `stream.db` once the snapshot starts.
 - **Owner `/restart` uses the graceful path.** It writes a restart note and
   schedules shutdown a few seconds later so the polling loop can confirm the
   command to Telegram first (otherwise the update is redelivered and restarts
@@ -135,9 +143,11 @@ Source: <https://render.com/docs/free>
    so the snapshot is the most recent pin, then restart, or set
    `DB_ALLOW_FRESH_START=true`. Use a dedicated backup chat.
 7. **Deploy handoff can still miss the last snapshot.** If the old instance's
-   final snapshot is not pinned within `DB_HANDOFF_SECONDS`, the replacement
-   continues with the earlier snapshot and logs a warning. Run `/backup` before
-   a planned deploy for a guaranteed pre-deploy point.
+   final snapshot is not pinned within `DB_HANDOFF_SECONDS` *and* the
+   replacement cannot reconcile after 3 attempts, startup stops without
+   publishing a backup (so no newer snapshot is overwritten); redeploy or
+   recover from the last pinned snapshot. Run `/backup` before a planned deploy
+   for a guaranteed pre-deploy point.
 
 ## Owner deployment checklist
 

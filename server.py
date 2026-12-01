@@ -39,6 +39,28 @@ _self_ping_task: asyncio.Task | None = None
 # deployment health check must fail while uninitialized, then go back to
 # liveness-only behavior so transient dependency failures never restart us.
 APP_INITIALIZED = False
+
+# Separate from APP_INITIALIZED (deployment health): while False, HTTP database
+# mutations are rejected so nothing can change stream.db during snapshot
+# adoption or while the final shutdown snapshot is taken. In-flight mutations
+# are tracked so they can be drained before copying the database.
+MUTATIONS_ENABLED = True
+_in_flight_mutations = 0
+_mutations_idle = asyncio.Event()
+_mutations_idle.set()
+
+
+def set_mutations_enabled(enabled: bool) -> None:
+    global MUTATIONS_ENABLED
+    MUTATIONS_ENABLED = enabled
+
+
+async def drain_mutations(timeout: float = 5.0) -> None:
+    """Wait until no HTTP database mutation is in flight (bounded)."""
+    try:
+        await asyncio.wait_for(_mutations_idle.wait(), timeout=timeout)
+    except asyncio.TimeoutError:
+        pass
 self_ping_state = {
     "enabled": ENABLE_SELF_PING,
     "configured": False,
@@ -214,11 +236,27 @@ async def handle_api_delete_file(request: web.Request) -> web.Response:
     identifier = request.match_info.get("identifier")
     user_id_str = request.query.get("user_id")
     user_id = int(user_id_str) if user_id_str and user_id_str.isdigit() else None
-    
-    success = await db.delete_file_by_id_or_token(identifier, user_id=user_id)
-    if success:
-        return web.json_response({"status": "success", "message": "File removed successfully"})
-    return web.json_response({"status": "error", "message": "File not found or unauthorized"}, status=404)
+
+    if not MUTATIONS_ENABLED:
+        # No database mutations while adopting a snapshot or snapshotting for
+        # shutdown; otherwise an acknowledged deletion could be reversed.
+        return web.json_response(
+            {"status": "error", "message": "Mutations are temporarily disabled"},
+            status=503,
+        )
+
+    global _in_flight_mutations
+    _in_flight_mutations += 1
+    _mutations_idle.clear()
+    try:
+        success = await db.delete_file_by_id_or_token(identifier, user_id=user_id)
+        if success:
+            return web.json_response({"status": "success", "message": "File removed successfully"})
+        return web.json_response({"status": "error", "message": "File not found or unauthorized"}, status=404)
+    finally:
+        _in_flight_mutations -= 1
+        if _in_flight_mutations == 0:
+            _mutations_idle.set()
 
 async def handle_api_stats(request: web.Request) -> web.Response:
     stats = await db.get_global_stats()

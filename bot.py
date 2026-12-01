@@ -1094,11 +1094,17 @@ async def main():
     if cleaned > 0:
         print(f"[db] Cleaned {cleaned} expired files on startup.")
 
+    # Deployment health (`/health`) is separate from the mutation gate. Block
+    # new HTTP database mutations before we are reachable, and drain in-flight
+    # ones, so nothing can change stream.db while we reconcile the snapshot.
+    server_module.set_mutations_enabled(False)
+    await server_module.drain_mutations()
+
     # /health becomes 200 here, so Render switches traffic and stops the old
     # instance (SIGTERM ~60 s later). Wait for its final snapshot, then adopt it
-    # before polling starts: no update handler can write in the meantime.
+    # before polling starts. HTTP mutations stay disabled until adoption ends.
     server_module.APP_INITIALIZED = True
-    if restore_status == "restored" and config.DB_HANDOFF_SECONDS > 0:
+    if persistence.backup_configured() and config.DB_HANDOFF_SECONDS > 0:
         print(
             f"[db] Handoff: waiting {config.DB_HANDOFF_SECONDS}s for the previous "
             f"instance's final snapshot..."
@@ -1116,10 +1122,21 @@ async def main():
             cleaned = await db.cleanup_expired_files()
             print("[db] Adopted the previous instance's final snapshot.")
         elif handoff == "error":
+            # Do NOT continue with an earlier snapshot: the next backup would
+            # pin it and delete a newer recovery snapshot. Keep writes and
+            # backup publication disabled and stop startup.
+            server_module.APP_INITIALIZED = False
             print(
-                "[db] WARNING: could not adopt a newer snapshot; continuing with "
-                "the earlier one. Run /backup before future deploys."
+                "[db] Could not reconcile the deploy handoff; stopping startup "
+                "without publishing a backup."
             )
+            try:
+                await server_runner.cleanup()
+            except Exception:
+                pass
+            raise RuntimeError("deploy handoff reconciliation failed")
+
+    server_module.set_mutations_enabled(True)
 
     # Shared HTTP ClientSession
     HTTP_SESSION = aiohttp.ClientSession()
@@ -1229,13 +1246,20 @@ async def main():
                 pass
         # Stop accepting updates first. Handlers run sequentially, and
         # stop_polling() cancels the in-flight one; its update is not confirmed
-        # and Telegram redelivers it after restart. Give cancellation a moment
-        # to unwind before snapshotting so no handler commits during the copy.
+        # and Telegram redelivers it after restart.
         await _stop_polling(polling_task)
+        # Block new HTTP database mutations and drain in-flight ones before
+        # copying stream.db, then stop accepting HTTP requests entirely.
+        server_module.set_mutations_enabled(False)
         await asyncio.sleep(0.5)
+        await server_module.drain_mutations()
+        try:
+            await server_runner.cleanup()
+        except Exception:
+            pass
         # Best-effort final snapshot so the most recent links survive a restart.
         # Keep this bounded: the platform kills the process after the shutdown
-        # deadline configured in render.yaml.
+        # deadline configured in render.yaml. No DB mutations can occur now.
         try:
             await asyncio.wait_for(persistence.backup_database(bot), timeout=20)
         except Exception as exc:
@@ -1244,10 +1268,6 @@ async def main():
             await HTTP_SESSION.close()
         try:
             await bot.session.close()
-        except Exception:
-            pass
-        try:
-            await server_runner.cleanup()
         except Exception:
             pass
         print(f"[{BRAND_NAME}] Shutdown complete.")
