@@ -1070,8 +1070,12 @@ async def main():
         if task is None or task.done():
             return
         try:
-            # Signals start_polling to cancel its internal _polling task.
-            await dp.stop_polling()
+            # Signals start_polling to cancel its internal _polling task. Bound the
+            # wait too: aiogram waits on its shutdown signal here, so a stalled
+            # shutdown callback must not block cleanup forever.
+            await asyncio.wait_for(dp.stop_polling(), timeout=10)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            pass
         except Exception:
             pass
         try:
