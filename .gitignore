@@ -8,3 +8,4 @@ tunnel_url.txt
 media_cache/
 *.log
 test_screenshots/
+restart_reason.txt
