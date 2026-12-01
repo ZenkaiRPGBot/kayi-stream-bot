@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "releases": [
+    {
+      "release_id": "2026.12.01-kayi-restart-notifications",
+      "date": "2026-12-01",
+      "build": "",
+      "commits": [],
+      "title": "Intelligent Restart Notifications",
+      "notes": [
+        "Kayi Arena-style restart notifications with release-note diffs",
+        "Versioned release-notes manifest and persistent last-announced tracking",
+        "Operational/Degraded status after initialization and recovery"
+      ]
+    },
+    {
+      "release_id": "2026.12.01-file-to-link-reliability",
+      "date": "2026-12-01",
+      "build": "",
+      "commits": [],
+      "title": "File to Link reliability and durable snapshots",
+      "notes": [
+        "Durable Telegram-pinned SQLite snapshots with verify-before-replace",
+        "Deploy handoff reconciliation and HTTP mutation draining",
+        "Unchanged-database backup deduplication",
+        "Idempotent duplicate /restart protection"
+      ]
+    },
+    {
+      "release_id": "2026.12.01-render-keepalive",
+      "date": "2026-12-01",
+      "build": "",
+      "commits": [],
+      "title": "External keep-alive",
+      "notes": [
+        "Supervised self-ping and external GitHub Actions keep-alive template",
+        "Health liveness and readiness split with deployment gating"
+      ]
+    }
+  ]
+}

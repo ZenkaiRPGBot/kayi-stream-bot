@@ -12,6 +12,7 @@ external database or hosting change.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import sqlite3
 import tempfile
@@ -38,6 +39,9 @@ LAST_RESTORE_STATUS = "not_attempted"
 LAST_RESTORE_MESSAGE_ID: int | None = None
 LAST_BACKUP_AT: float | None = None
 LAST_BACKUP_OK: bool | None = None
+# Last snapshot content hash successfully uploaded+verified+pinned; used to skip
+# unnecessary duplicate uploads when nothing changed.
+_last_uploaded_fingerprint: str | None = None
 
 
 def _snapshot_sync(source: str, destination: str) -> None:
@@ -103,17 +107,64 @@ async def _pinned_backup_id(bot: Bot) -> int | None:
     return None
 
 
+def _snapshot_fingerprint(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+async def _backup_chat_is_safe(bot: Bot) -> bool:
+    """Best-effort refusal to publish backups to public/non-private chats."""
+    if not config.DB_BACKUP_REQUIRE_PRIVATE:
+        return True
+    try:
+        chat = await bot.get_chat(config.DB_BACKUP_CHAT_ID)
+    except Exception as exc:
+        print(f"[backup] Could not inspect backup chat; refusing to publish: {exc}")
+        return False
+    chat_type = str(getattr(chat, "type", "") or "")
+    username = getattr(chat, "username", None)
+    # Private bot chats are safe; channels are safe only if not public.
+    if chat_type == "private":
+        return True
+    if chat_type == "channel":
+        return not bool(username)
+    print(f"[backup] Backup chat type {chat_type!r} is not private; refusing to publish")
+    return False
+
+
+async def _download_message_document(bot: Bot, message, destination: str) -> bool:
+    document = getattr(message, "document", None)
+    if not document:
+        return False
+    try:
+        await bot.download(document, destination=destination)
+        return True
+    except Exception as exc:
+        print(f"[backup] Could not download uploaded snapshot for verification: {exc}")
+        return False
+
+
+def _same_file(a: str, b: str) -> bool:
+    try:
+        return _snapshot_fingerprint(a) == _snapshot_fingerprint(b)
+    except OSError:
+        return False
+
+
 async def backup_database(bot: Bot) -> bool:
     """Upload a consistent snapshot and keep it as the pinned backup.
 
-    Returns False on any failure. The previous snapshot is deleted only after
-    the new one is pinned, so a failed pin never destroys the recovery point.
+    Returns False on any failure. A new snapshot is sent, downloaded back and
+    verified (integrity + schema + content match) BEFORE it replaces the
+    previous pinned snapshot; the old message is deleted only after the new one
+    is pinned. Unchanged databases are not re-uploaded.
     """
-    global LAST_BACKUP_AT, LAST_BACKUP_OK
+    global LAST_BACKUP_AT, LAST_BACKUP_OK, _last_uploaded_fingerprint
     if not backup_configured():
         return False
-    # The integrity check reads the whole database synchronously; keep it off
-    # the event loop so active streams and /health are not paused.
     if not await asyncio.to_thread(database_has_schema):
         return False
     LAST_BACKUP_AT = time.time()
@@ -122,6 +173,7 @@ async def backup_database(bot: Bot) -> bool:
         fd, temp_path = tempfile.mkstemp(prefix="kayi-stream-backup-", suffix=".db")
         os.close(fd)
         os.unlink(temp_path)
+        verify_path = temp_path + ".verify"
         try:
             await snapshot_database(temp_path)
             size = os.path.getsize(temp_path)
@@ -131,6 +183,14 @@ async def backup_database(bot: Bot) -> bool:
                     f"20 MB restore limit; not uploading"
                 )
                 return False
+            fingerprint = _snapshot_fingerprint(temp_path)
+            if fingerprint == _last_uploaded_fingerprint:
+                # Nothing changed since the last verified upload; do not clutter
+                # the backup chat with duplicate snapshots.
+                LAST_BACKUP_OK = True
+                return True
+            if not await _backup_chat_is_safe(bot):
+                return False
             previous_id = await _pinned_backup_id(bot)
             message = await bot.send_document(
                 chat_id=config.DB_BACKUP_CHAT_ID,
@@ -138,6 +198,27 @@ async def backup_database(bot: Bot) -> bool:
                 caption=BACKUP_MARKER,
                 disable_notification=True,
             )
+            # Verify the uploaded artifact by downloading it back BEFORE
+            # replacing/pinning over the previous recoverable snapshot.
+            verified = False
+            try:
+                if await _download_message_document(bot, message, verify_path):
+                    verified = _is_valid_database(verify_path) and _same_file(temp_path, verify_path)
+            finally:
+                try:
+                    os.remove(verify_path)
+                except OSError:
+                    pass
+            if not verified:
+                print("[backup] Uploaded snapshot failed verification; keeping previous pinned backup")
+                try:
+                    await bot.delete_message(
+                        chat_id=config.DB_BACKUP_CHAT_ID,
+                        message_id=message.message_id,
+                    )
+                except Exception:
+                    pass
+                return False
             try:
                 await bot.pin_chat_message(
                     chat_id=config.DB_BACKUP_CHAT_ID,
@@ -147,7 +228,7 @@ async def backup_database(bot: Bot) -> bool:
             except Exception as exc:
                 # The new message is not the pinned recovery point, so keep the
                 # old one and let the loop retry later.
-                print(f"[backup] Snapshot sent but pin failed; keeping previous: {exc}")
+                print(f"[backup] Snapshot sent+verified but pin failed; keeping previous: {exc}")
                 try:
                     await bot.delete_message(
                         chat_id=config.DB_BACKUP_CHAT_ID,
@@ -164,17 +245,19 @@ async def backup_database(bot: Bot) -> bool:
                     )
                 except Exception:
                     pass
-            print(f"[backup] Database snapshot uploaded (message {message.message_id})")
+            print(f"[backup] Database snapshot uploaded+verified (message {message.message_id})")
+            _last_uploaded_fingerprint = fingerprint
             LAST_BACKUP_OK = True
             return True
         except Exception as exc:
             print(f"[backup] Database snapshot failed: {exc}")
             return False
         finally:
-            try:
-                os.remove(temp_path)
-            except OSError:
-                pass
+            for path in (temp_path, verify_path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
 
 
 async def _pinned_snapshot(bot: Bot):

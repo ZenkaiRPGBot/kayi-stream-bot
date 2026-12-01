@@ -6,6 +6,7 @@ import html
 import subprocess
 import asyncio
 import signal
+from pathlib import Path
 from datetime import datetime
 import aiohttp
 import psutil
@@ -314,46 +315,18 @@ async def setup_bot_commands(bot: Bot):
         except Exception as e:
             print(f"[menu] Could not configure chat menu button: {e}")
 
-def _consume_restart_reason() -> str:
-    reason_file = os.path.join(os.path.dirname(__file__), "restart_reason.txt")
-    if not os.path.exists(reason_file):
-        return ""
-    try:
-        with open(reason_file, "r", encoding="utf-8") as f:
-            content = " ".join(line.strip("-•* ").strip() for line in f.read().splitlines() if line.strip())
-        os.remove(reason_file)
-        return content
-    except Exception:
-        return ""
+async def send_restart_notification(bot: Bot, *, recovery_errors: int = 0):
+    """Kayi Arena-style intelligent restart notification."""
+    from restart_notify import RestartNotifier
 
-async def send_restart_notification(bot: Bot):
-    reason = _consume_restart_reason()
-    now_ist_str = datetime.now(IST).strftime("%I:%M %p IST · %b %d")
-    lines = [
-        f"<b>{BRAND_NAME} Online 🟢</b>",
-        "",
-        "<b>Status:</b> Running smoothly",
-    ]
-    if reason:
-        lines.append(f"<b>Note:</b> {html.escape(reason)}")
-    lines.append(f"<b>Time:</b> <code>{now_ist_str}</code>")
-    msg_text = "\n".join(lines)
-
-    targets = []
-    if LOG_CHANNEL_ID:
-        targets.append(LOG_CHANNEL_ID)
-    if OWNER_ID and str(OWNER_ID) != LOG_CHANNEL_ID:
-        targets.append(OWNER_ID)
-
-    for chat_id in targets:
-        try:
-            await bot.send_message(
-                chat_id=chat_id,
-                text=msg_text,
-                parse_mode=ParseMode.HTML
-            )
-        except Exception as e:
-            print(f"[restart] Could not notify {chat_id}: {e}")
+    notifier = RestartNotifier(
+        bot,
+        owner_id=OWNER_ID,
+        log_channel_id=LOG_CHANNEL_ID,
+        brand_name=BRAND_NAME,
+        root=Path(os.path.dirname(__file__)),
+    )
+    await notifier.notify_once(recovery_errors=recovery_errors)
 
 # ==============================================================================
 # UI STRINGS & KEYBOARD BUILDERS
@@ -656,8 +629,16 @@ async def cmd_stats(message: types.Message, bot: Bot):
 
 @dp.message(Command("restart"))
 async def cmd_restart(message: types.Message, bot: Bot):
-    if message.from_user.id != OWNER_ID:
+    user_id = message.from_user.id if message.from_user else None
+    if user_id != OWNER_ID:
         await message.reply("Access denied. Owner only.")
+        return
+    # Safe idempotent /restart: a redelivered Telegram update that was already
+    # processed must NOT schedule another restart (no restart loop).
+    chat_id = message.chat.id if message.chat else 0
+    update_key = f"restart:{chat_id}:{message.message_id}"
+    if not await db.claim_restart_update(update_key):
+        print(f"[restart] Duplicate /restart ignored: {update_key}")
         return
     # Extract reason from command args
     reason = ""

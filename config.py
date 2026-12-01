@@ -73,10 +73,32 @@ SELF_PING_INTERVAL = float(os.getenv("SELF_PING_INTERVAL", "240"))
 # keeps one pinned database snapshot in a Telegram chat and restores it on
 # startup if the local database is missing or empty.
 DB_BACKUP_ENABLED = os.getenv("DB_BACKUP_ENABLED", "true").lower() in ("1", "true", "yes")
-try:
-    DB_BACKUP_CHAT_ID = int(os.getenv("DB_BACKUP_CHAT_ID", LOG_CHANNEL_ID or "0"))
-except ValueError:
-    DB_BACKUP_CHAT_ID = 0
+# Dedicated private backup chat/channel. Accepts a numeric chat id or an
+# @username; numeric private-channel ids are safest. Falls back to LOG_CHANNEL_ID
+# for backwards compatibility, but operators should set a dedicated private
+# DB_BACKUP_CHAT_ID so backups are never sent to a public log channel.
+def _backup_chat_id(value: str | int | None) -> int | str | None:
+    raw = str(value if value is not None else "").strip()
+    if not raw or raw == "0":
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        if raw.startswith("@") and len(raw) > 1:
+            return raw
+        if raw.lstrip("-").isdigit():
+            return int(raw)
+        return raw or None
+
+DB_BACKUP_CHAT_ID: int | str = (
+    _backup_chat_id(os.getenv("DB_BACKUP_CHAT_ID"))
+    or _backup_chat_id(LOG_CHANNEL_ID)
+    or 0
+)
+# When true, refuse to publish backups to public groups/channels or chats whose
+# members cannot be proven private. Set DB_BACKUP_REQUIRE_PRIVATE=false only if
+# you understand the exposure risk.
+DB_BACKUP_REQUIRE_PRIVATE = os.getenv("DB_BACKUP_REQUIRE_PRIVATE", "true").lower() in ("1", "true", "yes")
 DB_BACKUP_INTERVAL_SECONDS = int(os.getenv("DB_BACKUP_INTERVAL_SECONDS", "120"))
 # After the replacement is healthy (so Render switches traffic and the old
 # instance receives SIGTERM), wait for the old instance's final snapshot to be

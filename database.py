@@ -35,6 +35,19 @@ async def init_db():
                 uploaded_at TIMESTAMP
             )
         """)
+        # Kayi-style restart notification durable state + idempotent /restart.
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS restart_state (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS processed_restart_updates (
+                update_key TEXT PRIMARY KEY,
+                processed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
         # Migration: ensure display_id exists if table was pre-existing
         try:
             await db.execute("ALTER TABLE files ADD COLUMN display_id TEXT;")
@@ -267,3 +280,42 @@ async def check_rate_limit(user_id: int, limit: int = 5) -> bool:
         async with db.execute("SELECT COUNT(*) FROM user_activity WHERE user_id = ? AND uploaded_at > ?", (user_id, window.isoformat())) as cursor:
             count = (await cursor.fetchone())[0]
             return count < limit
+
+
+# ---------------------------------------------------------------------------
+# Kayi-style restart notification state + idempotent /restart deduplication
+# ---------------------------------------------------------------------------
+async def get_restart_state(key: str) -> str | None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute("SELECT value FROM restart_state WHERE key = ?", (key,)) as cur:
+            row = await cur.fetchone()
+            return row[0] if row else None
+
+
+async def set_restart_state(key: str, value: str) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT INTO restart_state (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value),
+        )
+        await db.commit()
+
+
+async def claim_restart_update(update_key: str) -> bool:
+    """Return True if this update was not seen before; durably record it.
+
+    Redelivery of an already processed Telegram update returns False, so a
+    duplicate /restart cannot start a restart loop. State is in stream.db and
+    therefore included in the Telegram snapshot restored on Render restart.
+    """
+    async with aiosqlite.connect(DB_PATH) as db:
+        try:
+            await db.execute(
+                "INSERT INTO processed_restart_updates (update_key) VALUES (?)",
+                (update_key,),
+            )
+            await db.commit()
+            return True
+        except aiosqlite.IntegrityError:
+            return False

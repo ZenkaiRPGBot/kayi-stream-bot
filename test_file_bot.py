@@ -47,6 +47,22 @@ def _check_persistence() -> None:
         assert persistence.database_has_schema(empty)
 
 
+async def _check_restart_dedup() -> None:
+    import tempfile
+
+    previous = db.DB_PATH
+    with tempfile.TemporaryDirectory(prefix="kayi-restart-") as tmp:
+        try:
+            db.DB_PATH = os.path.join(tmp, "test.db")
+            await db.init_db()
+            key = "restart:12345:6789"
+            assert await db.claim_restart_update(key) is True
+            # Redelivered duplicate /restart update is ignored durably.
+            assert await db.claim_restart_update(key) is False
+        finally:
+            db.DB_PATH = previous
+
+
 async def _check_handoff() -> None:
     from types import SimpleNamespace
 
@@ -405,7 +421,13 @@ async def run_file_bot_test_suite():
     await _check_handoff()
     print("  [PASS] 16. Deploy handoff adopts a newer pinned snapshot; unchanged pins are left alone.")
 
-    print("\n[SUMMARY] ALL 16/16 Kayi File to Link Bot Tests PASSED successfully!\n")
+    # --------------------------------------------------------------------------
+    # 17. Idempotent duplicate /restart protection persisted in stream.db
+    # --------------------------------------------------------------------------
+    await _check_restart_dedup()
+    print("  [PASS] 17. Duplicate /restart update delivery is ignored durably.")
+
+    print("\n[SUMMARY] ALL 17/17 Kayi File to Link Bot Tests PASSED successfully!\n")
 
 if __name__ == "__main__":
     asyncio.run(run_file_bot_test_suite())
