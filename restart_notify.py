@@ -88,6 +88,7 @@ class ReleaseEntry:
 class RestartState:
     last_announced_build: str = ""
     last_announced_release_id: str = ""
+    announced_at: str = ""
 
 
 def current_commit(root: Path | None = None) -> str:
@@ -189,6 +190,21 @@ def _restart_state_path() -> Path:
     )
 
 
+def _newer_state(a: RestartState, b: RestartState) -> RestartState:
+    def ts(state: RestartState) -> float:
+        try:
+            return datetime.fromisoformat(state.announced_at).timestamp() if state.announced_at else 0.0
+        except Exception:
+            return 0.0
+    a_ok = bool(a.last_announced_build or a.last_announced_release_id)
+    b_ok = bool(b.last_announced_build or b.last_announced_release_id)
+    if not a_ok:
+        return b
+    if not b_ok:
+        return a
+    return b if ts(b) >= ts(a) else a
+
+
 class RestartNotifier:
     """Send at most one branded startup alert per process with accurate notes."""
 
@@ -237,20 +253,22 @@ class RestartNotifier:
         return targets
 
     def _read_state(self) -> RestartState:
-        # 1) Local JSON mirror (RESTART_STATE_PATH / tmp)
+        # Read both mirrors and pick the newer valid state; a stale JSON mirror
+        # must not override a newer SQLite commit.
+        local = RestartState()
         try:
             payload = json.loads(self.state_path.read_text(encoding="utf-8"))
             if isinstance(payload, dict):
                 build = payload.get("last_announced_build") or payload.get("last_notified_commit") or ""
                 release_id = payload.get("last_announced_release_id") or ""
-                return RestartState(
+                local = RestartState(
                     last_announced_build=build.strip() if isinstance(build, str) else "",
                     last_announced_release_id=release_id.strip() if isinstance(release_id, str) else "",
+                    announced_at=str(payload.get("announced_at") or ""),
                 )
         except Exception:
             pass
-        # 2) stream.db `restart_state` table (snapshotted to Telegram backup)
-        return self._read_state_from_db()
+        return _newer_state(local, self._read_state_from_db())
 
     def _read_state_from_db(self) -> RestartState:
         db_path = self.root / "stream.db"
@@ -261,15 +279,20 @@ class RestartNotifier:
                 rows = dict(conn.execute("SELECT key, value FROM restart_state").fetchall())
             build = rows.get("last_announced_build") or rows.get("last_notified_commit") or ""
             release_id = rows.get("last_announced_release_id") or ""
-            return RestartState(last_announced_build=build, last_announced_release_id=release_id)
+            return RestartState(
+                last_announced_build=build,
+                last_announced_release_id=release_id,
+                announced_at=rows.get("announced_at") or "",
+            )
         except Exception:
             return RestartState()
 
     def _write_state(self, build: str, release_id: str, announced_at: datetime) -> None:
+        ts = announced_at.astimezone(IST).isoformat()
         payload = json.dumps({
             "last_announced_build": build,
             "last_announced_release_id": release_id,
-            "announced_at": announced_at.astimezone(IST).isoformat(),
+            "announced_at": ts,
         }, indent=2)
         try:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -284,16 +307,16 @@ class RestartNotifier:
             db_path = self.root / "stream.db"
             with closing(sqlite3.connect(str(db_path))) as conn:
                 conn.execute("CREATE TABLE IF NOT EXISTS restart_state (key TEXT PRIMARY KEY, value TEXT)")
-                conn.execute(
-                    "INSERT INTO restart_state (key, value) VALUES (?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                for key, value in (
                     ("last_announced_build", build),
-                )
-                conn.execute(
-                    "INSERT INTO restart_state (key, value) VALUES (?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     ("last_announced_release_id", release_id),
-                )
+                    ("announced_at", ts),
+                ):
+                    conn.execute(
+                        "INSERT INTO restart_state (key, value) VALUES (?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                        (key, value),
+                    )
                 conn.commit()
         except Exception as exc:
             logger.warning("Could not persist restart state in stream.db: %s", type(exc).__name__)

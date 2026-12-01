@@ -42,6 +42,10 @@ LAST_BACKUP_OK: bool | None = None
 # Last snapshot content hash successfully uploaded+verified+pinned; used to skip
 # unnecessary duplicate uploads when nothing changed.
 _last_uploaded_fingerprint: str | None = None
+# Identity of the last uploaded+pinned message; an unchanged fingerprint only
+# skips re-upload if that message is still the pinned recovery point.
+_last_uploaded_chat_id: str | None = None
+_last_uploaded_message_id: int | None = None
 
 
 def _snapshot_sync(source: str, destination: str) -> None:
@@ -162,7 +166,7 @@ async def backup_database(bot: Bot) -> bool:
     previous pinned snapshot; the old message is deleted only after the new one
     is pinned. Unchanged databases are not re-uploaded.
     """
-    global LAST_BACKUP_AT, LAST_BACKUP_OK, _last_uploaded_fingerprint
+    global LAST_BACKUP_AT, LAST_BACKUP_OK, _last_uploaded_fingerprint, _last_uploaded_chat_id, _last_uploaded_message_id
     if not backup_configured():
         return False
     if not await asyncio.to_thread(database_has_schema):
@@ -185,10 +189,17 @@ async def backup_database(bot: Bot) -> bool:
                 return False
             fingerprint = _snapshot_fingerprint(temp_path)
             if fingerprint == _last_uploaded_fingerprint:
-                # Nothing changed since the last verified upload; do not clutter
-                # the backup chat with duplicate snapshots.
-                LAST_BACKUP_OK = True
-                return True
+                # Nothing changed since the last verified upload; skip only if
+                # that exact message is still the pinned recovery point. If it
+                # was deleted or unpinned, re-upload + verify again.
+                pinned_now = await _pinned_backup_id(bot)
+                if (
+                    pinned_now
+                    and pinned_now == _last_uploaded_message_id
+                    and _last_uploaded_chat_id == str(config.DB_BACKUP_CHAT_ID)
+                ):
+                    LAST_BACKUP_OK = True
+                    return True
             if not await _backup_chat_is_safe(bot):
                 return False
             previous_id = await _pinned_backup_id(bot)
@@ -247,6 +258,8 @@ async def backup_database(bot: Bot) -> bool:
                     pass
             print(f"[backup] Database snapshot uploaded+verified (message {message.message_id})")
             _last_uploaded_fingerprint = fingerprint
+            _last_uploaded_chat_id = str(config.DB_BACKUP_CHAT_ID)
+            _last_uploaded_message_id = message.message_id
             LAST_BACKUP_OK = True
             return True
         except Exception as exc:

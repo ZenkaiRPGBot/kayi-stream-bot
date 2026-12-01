@@ -656,17 +656,21 @@ async def cmd_restart(message: types.Message, bot: Bot):
                 f.write("Manual restart requested by owner")
     except Exception:
         pass
-    await message.reply("<b>Restarting streaming server...</b>", parse_mode=ParseMode.HTML)
 
     async def _delayed_shutdown():
         # Let the polling loop fetch the next batch, which confirms this update
-        # to Telegram; otherwise the /restart update would be redelivered and
-        # restart the process again in a loop.
+        # to Telegram; otherwise the /restart update would be redelivered.
         await asyncio.sleep(5)
         if _shutdown_event is not None:
             _shutdown_event.set()
 
+    # Schedule restart BEFORE the fallible acknowledgement. The durable
+    # claim_restart_update above still prevents a redelivery from rescheduling.
     asyncio.create_task(_delayed_shutdown())
+    try:
+        await message.reply("<b>Restarting streaming server...</b>", parse_mode=ParseMode.HTML)
+    except Exception as e:
+        print(f"[restart] Could not send restart acknowledgement: {e}")
 
 # ==============================================================================
 # CALLBACK QUERY HANDLERS

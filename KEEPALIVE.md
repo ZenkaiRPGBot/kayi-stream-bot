@@ -14,6 +14,9 @@ workspace/account.**
    - Classic PAT: `repo` **and `workflow`** scopes at
      `https://github.com/settings/tokens`; set it as git credential or `GH_TOKEN`.
      Do not paste the token into chat or commit it.
+   - **If you set `GH_TOKEN`, run `gh auth setup-git --hostname github.com`**
+     (or install a git credential helper) and use an **HTTPS** remote for the
+     push; `GH_TOKEN` alone does not rewrite an existing git credential.
    - Fine-grained PAT: `Contents: Read and write` **and `Workflows: Read and write`.**
 2. **Copy the template** in your clone:
    ```powershell
